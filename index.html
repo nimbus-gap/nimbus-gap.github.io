@@ -1,0 +1,1067 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e7490">
+<meta name="description" content="Find a dry gap for a walk: a short-range rain estimate for any spot in Israel, from the IMS rain radar.">
+<title>Nimbus Gap</title>
+<!--
+  Nimbus Gap: one static page. Everything is computed in the browser:
+    - the radar frames come from a relay (FEED below) that only passes on what IMS publishes;
+    - the cloud motion, the per-point forecast and the dry-slot search run here, so a visitor's places never leave
+      their device (they are kept in this browser's localStorage, and nowhere else);
+    - there are no accounts, no cookies and no default location.
+  Feed contract: <FEED>/latest.json = {fetched, frames: [{id: "YYYYMMDDHHMM" (Israel time)}], colorbar: [["#hex", mm/h]]}
+                 <FEED>/frame/<id>.png = 940x940 PNG, transparent = dry, colours = the colour bar's classes.
+-->
+<script>
+// Base URL of the radar relay. On this machine dev-relay.mjs serves it next to the page; in production it is the
+// Cloudflare Worker in relay/ (set its address here after the first deploy).
+window.RAIN_FEED = ["localhost", "127.0.0.1"].includes(location.hostname) ? "feed" : "https://RELAY_ADDRESS_NOT_SET";
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root {
+  --bg: #f2f6f8; --panel: #ffffff; --line: #dde5ea; --line-strong: #c4d0d8; --fg: #10212b; --muted: #5a6d78; --faint: #8a9ba5;
+  --acc: #0e7490; --acc-soft: rgba(14, 116, 144, 0.12); --dry: #16a34a; --dry-soft: rgba(22, 163, 74, 0.16);
+  --rain: #2563eb; --hot: #e5484d; --warn: #b45309; --warn-soft: rgba(217, 119, 6, 0.12);
+  --shadow: 0 1px 2px rgba(16, 33, 43, 0.06), 0 6px 18px rgba(16, 33, 43, 0.06);
+  --font: "Rubik", "Segoe UI", system-ui, -apple-system, sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0a1116; --panel: #121c23; --line: #1f2d36; --line-strong: #2d3f4a; --fg: #e3edf2; --muted: #98aeb9; --faint: #687f8b;
+    --acc: #22d3ee; --acc-soft: rgba(34, 211, 238, 0.14); --dry: #4ade80; --dry-soft: rgba(74, 222, 128, 0.16);
+    --rain: #60a5fa; --hot: #ff6b6b; --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, 0.12);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 6px 18px rgba(0, 0, 0, 0.3); color-scheme: dark; }
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 var(--font); min-height: 100vh; }
+button, input { font: inherit; color: inherit; }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.wrap { max-width: 640px; margin: 0 auto; padding: 18px max(16px, env(safe-area-inset-right, 0px)) 60px max(16px, env(safe-area-inset-left, 0px)); display: grid; gap: 14px; }
+h1 { margin: 0; font-size: 24px; font-weight: 700; }
+.sub { color: var(--muted); font-size: 13px; }
+.err { color: var(--hot); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 14px; display: grid; gap: 10px; }
+.card h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.now { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; align-items: center; }
+.now .ic { font-size: 44px; line-height: 1; grid-row: span 2; }
+.now .big { font-size: 22px; font-weight: 600; }
+.firstrun { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.chartbody { display: grid; gap: 10px; }
+.go { border: 0; border-radius: 16px; padding: 16px; background: var(--acc); color: #fff; font-weight: 700; font-size: 18px; cursor: pointer; box-shadow: var(--shadow); }
+@media (prefers-color-scheme: dark) { .go { color: #062028; } }
+.go:disabled { opacity: .5; cursor: default; }
+.watch { border-color: var(--acc); }
+.watch .st { font-size: 18px; font-weight: 600; }
+.events { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; font-size: 14px; }
+.events li { border-top: 1px solid var(--line); padding-top: 6px; }
+.events time { color: var(--faint); font-size: 12px; margin-inline-end: 6px; }
+.foot { font-size: 12px; color: var(--faint); text-align: center; padding: 0 8px; }
+.foot a { color: inherit; }
+.chart svg { width: 100%; height: 120px; display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-inline-end: 5px; vertical-align: -1px; }
+.slotline { font-size: 15px; }
+.slotline b { color: var(--dry); }
+.drizzle { border-top: 1px solid var(--line); padding-top: 8px; }
+.drizzle summary, .about summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.drizzle[open] { display: grid; gap: 8px; }
+.row { display: grid; grid-template-columns: 90px minmax(0, 1fr); align-items: center; gap: 10px; }
+.row > span { color: var(--muted); font-size: 14px; }
+.seg { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: 12px; background: var(--line); }
+.seg button { flex: 1 1 0; border: 0; border-radius: 9px; padding: 7px 6px; background: transparent; cursor: pointer; font-weight: 500; color: var(--muted); font-size: 14px; white-space: nowrap; }
+.seg button[aria-pressed="true"] { background: var(--panel); color: var(--fg); box-shadow: var(--shadow); }
+.step { display: flex; align-items: center; gap: 8px; }
+.step button { width: 40px; height: 38px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel); cursor: pointer; font-size: 18px; }
+.step output { min-width: 64px; text-align: center; font-weight: 600; }
+.btn { border: 1px solid var(--line-strong); border-radius: 12px; padding: 9px 16px; background: var(--panel); cursor: pointer; font-weight: 600; }
+.btn.pri { background: var(--acc); border-color: var(--acc); color: #fff; }
+@media (prefers-color-scheme: dark) { .btn.pri { color: #062028; } }
+.btn.sm { padding: 5px 10px; font-size: 13px; }
+.btn.danger { color: var(--hot); border-color: var(--hot); margin-inline-end: auto; }
+#map { height: 320px; border-radius: 12px; overflow: hidden; background: var(--line); }
+/* the map is toned down so the radar colours stand out; in dark mode it is inverted (the radar layer is not) */
+#map .leaflet-tile-pane { filter: grayscale(.75) contrast(.95); }
+@media (prefers-color-scheme: dark) { #map .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) grayscale(.6) brightness(.85) contrast(.9); } }
+.player { display: grid; grid-template-columns: 44px 44px auto minmax(0, 1fr); align-items: center; gap: 10px; }
+.player button { width: 44px; height: 40px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel); cursor: pointer; font-size: 17px; }
+.player .nowb { width: auto; padding: 0 10px; font-size: 14px; font-weight: 600; }
+.player input { width: 100%; accent-color: var(--acc); }
+.ft { grid-column: 1 / -1; font-variant-numeric: tabular-nums; font-size: 14px; font-weight: 600; text-align: center; min-height: 20px; }
+.ft small { font-weight: 400; color: var(--muted); }
+.ft.fc { color: var(--rain); }
+.maptools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.maptools label, .check { font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.maptools input[type=range] { width: 120px; accent-color: var(--acc); }
+.maptools input[type=checkbox], .check input { accent-color: var(--acc); width: 18px; height: 18px; }
+.note { font-size: 12px; color: var(--faint); }
+.about { font-size: 13px; color: var(--muted); }
+.about ul { margin: 8px 0 0; padding-inline-start: 18px; display: grid; gap: 6px; }
+.about a { color: var(--acc); }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 10px 16px; border-radius: 12px;
+  font-size: 14px; box-shadow: var(--shadow); max-width: calc(100% - 32px); display: flex; align-items: center; gap: 14px; z-index: 1200; }
+.toast button { border: 0; background: transparent; color: var(--acc); font-weight: 700; cursor: pointer; padding: 2px 4px; }
+@media (prefers-color-scheme: light) { .toast button { color: #67e8f9; } }
+/* places bar (chips, scrolls sideways) + the places sheet */
+.places { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin: 0 -4px; padding: 2px 4px; scroll-snap-type: x proximity; }
+.places::-webkit-scrollbar { display: none; }
+.chip { flex: none; border: 1px solid var(--line-strong); border-radius: 999px; padding: 7px 13px; background: var(--panel); cursor: pointer;
+  font-weight: 500; font-size: 14px; color: var(--muted); white-space: nowrap; max-width: 180px; overflow: hidden; text-overflow: ellipsis; scroll-snap-align: start; }
+.chip[aria-pressed="true"] { background: var(--acc); border-color: var(--acc); color: #fff; box-shadow: var(--shadow); }
+@media (prefers-color-scheme: dark) { .chip[aria-pressed="true"] { color: #062028; } }
+.chip.ghost { border-style: dashed; }
+.scrim { position: fixed; inset: 0; background: rgba(5, 15, 20, .45); z-index: 1100; }
+.sheet { position: fixed; z-index: 1101; inset: auto 0 0 0; margin: 0 auto; max-width: 640px; max-height: 92vh; min-height: 60vh;
+  background: var(--panel); border-radius: 20px 20px 0 0; box-shadow: 0 -8px 30px rgba(0, 0, 0, .25); display: grid; grid-template-rows: auto 1fr;
+  padding-bottom: env(safe-area-inset-bottom, 0px); animation: up .22s cubic-bezier(.2, .8, .2, 1); }
+@keyframes up { from { transform: translateY(40px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .sheet { animation: none; } }
+.sheethead { display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; padding: 10px 8px 6px; border-bottom: 1px solid var(--line); }
+.sheethead h2 { grid-column: 2; margin: 0; text-align: center; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheethead #sheetback { grid-column: 1; grid-row: 1; }
+.sheethead #sheetclose { grid-column: 3; }
+.iconbtn { width: 40px; height: 40px; border: 0; border-radius: 10px; background: transparent; cursor: pointer; font-size: 18px; color: var(--muted); }
+.iconbtn.sm { width: 32px; height: 32px; font-size: 14px; }
+.sheetbody { overflow-y: auto; padding: 12px 14px 18px; display: grid; gap: 10px; align-content: start; }
+.searchbox { display: flex; align-items: center; gap: 8px; border: 1.5px solid var(--acc); border-radius: 12px; padding: 4px 6px 4px 12px; background: var(--bg); }
+.searchbox input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 8px 0; font-size: 16px; outline: none; }
+.searchbox input::-webkit-search-cancel-button { display: none; }
+.plist { list-style: none; margin: 0; padding: 0; display: grid; }
+.plist li + li { border-top: 1px solid var(--line); }
+.prow { all: unset; box-sizing: border-box; width: 100%; cursor: pointer; display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 10px 4px; border-radius: 10px; }
+.prow:hover, .prow[aria-selected="true"] { background: var(--acc-soft); }
+.prow:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
+.prow .pic { width: 36px; height: 36px; border-radius: 50%; background: var(--line); display: grid; place-items: center; font-size: 17px; }
+.prow b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow small { display: block; color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow .km { color: var(--faint); font-size: 12px; white-space: nowrap; }
+.prow.add .pic { background: var(--acc-soft); color: var(--acc); font-weight: 700; }
+.pline { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.picked { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 10px; border: 1px solid var(--line); border-radius: 12px; }
+.picked .pic { width: 36px; height: 36px; border-radius: 50%; background: var(--acc-soft); display: grid; place-items: center; }
+.picked b { display: block; font-weight: 500; }
+.picked small { color: var(--faint); font-size: 12px; }
+.field { display: grid; gap: 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.field input { font-size: 16px; font-weight: 400; color: var(--fg); padding: 11px 12px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--bg); }
+.sheetactions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.sheetactions .pri { min-width: 120px; }
+.empty { text-align: center; color: var(--muted); padding: 14px 6px; font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🌦️ Nimbus Gap</h1>
+    <div class="sub" id="radarline">Loading radar…</div>
+  </header>
+
+  <nav class="places" id="where" aria-label="Places"></nav>
+
+  <section class="card" aria-live="polite">
+    <div class="now">
+      <div class="ic" id="nowic">⏳</div>
+      <div class="big" id="nowbig">…</div>
+      <div class="sub" id="nowsub"></div>
+    </div>
+  </section>
+
+  <section class="card chart">
+    <h2 id="charttitle">Rain: last hour and next two</h2>
+    <div class="chartbody" id="chartbody">
+    <svg id="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Rain timeline"></svg>
+    <div class="legend">
+      <span><i style="background:var(--faint)"></i>observed</span>
+      <span><i style="background:var(--rain)"></i>estimate</span>
+      <span><i style="background:var(--dry-soft);outline:1px solid var(--dry)"></i>clear slot</span>
+      <span id="limitlbl"></span>
+    </div>
+    <div class="slotline" id="slotline"></div>
+    <div class="sub" id="chartempty"></div>
+    <details class="drizzle">
+      <summary id="drizzlesum"></summary>
+      <label class="check"><input type="checkbox" id="drizzle"> Allow drizzle in dry/clear slots</label>
+      <div class="row" id="lvlrow"><span>Up to (mm/h)</span>
+        <div class="seg" id="lvl">
+          <button data-v="0.1">0.1</button><button data-v="0.2">0.2</button><button data-v="0.7">0.7</button><button data-v="1.2">1.2</button><button data-v="2">2</button>
+        </div></div>
+      <div class="note" id="lvlnote"></div>
+    </details>
+    </div>
+  </section>
+
+  <section class="card" id="controls">
+    <div class="row"><span>Walk</span>
+      <div class="step"><button id="wminus" aria-label="Shorter">−</button><output id="walk">25 min</output><button id="wplus" aria-label="Longer">+</button></div></div>
+    <div class="row"><span>Watch for</span>
+      <div class="seg" id="span">
+        <button data-v="30">30 m</button><button data-v="60">1 h</button><button data-v="90">1.5 h</button><button data-v="120">2 h</button>
+      </div></div>
+  </section>
+
+  <button class="go" id="go">🔔 Notify me of a clear slot</button>
+
+  <section class="card watch" id="watch" hidden>
+    <h2>Watching</h2>
+    <div class="st" id="wst"></div>
+    <div class="sub" id="wsub"></div>
+    <div><button class="btn pri" id="done">✓ Done</button></div>
+    <ul class="events" id="wevents"></ul>
+    <div class="note" id="wnote"></div>
+  </section>
+
+  <section class="card">
+    <h2>Radar map</h2>
+    <div id="map"></div>
+    <div class="player">
+      <button id="play" aria-label="Pause">⏸</button>
+      <button id="last" aria-label="Latest frame" title="Latest radar frame">⏭</button>
+      <button id="nowbtn" class="nowb" aria-label="Now (estimated)" title="Estimated radar for this minute">Now</button>
+      <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Frame">
+      <span id="ftime" class="ft">…</span>
+    </div>
+    <div class="maptools">
+      <label><input type="checkbox" id="fcast" checked> Estimated frames (+1 h)</label>
+    </div>
+    <div class="maptools">
+      <label>Radius <input type="range" id="radius" min="0.5" max="3" step="0.1"><output id="radiusv"></output></label>
+      <button class="btn" id="editpin" hidden>Move pin</button>
+    </div>
+    <!-- Credit wording per the IMS terms of use (ims.gov.il/he/termOfuse): source = IMS, IMS not responsible, not a party. -->
+    <div class="note">Radar data source: Israel Meteorological Service (IMS), a new image about every 5 minutes. This is an unofficial page: the estimates and slots are its own processing; IMS bears no responsibility for the data or its use and is not a party to this publication.</div>
+  </section>
+
+  <details class="card about">
+    <summary>About, accuracy and privacy</summary>
+    <ul>
+      <li><b>How it works.</b> The page looks at how the rain on the radar moved over the last 15 minutes or so and assumes it keeps moving the same way. Times are Israel time.</li>
+      <li><b>It can be wrong.</b> Showers grow, fade and turn. Expect it to be useful for 30 to 45 minutes ahead and rough beyond an hour.</li>
+      <li><b>The data can be late or missing.</b> Radar images arrive 5 to 12 minutes after they are taken, and the feed can stop without notice. The page says so when the radar is late.</li>
+      <li><b>Not for safety decisions.</b> For floods, storms and warnings use the official IMS forecasts and alerts.</li>
+      <li><b>No warranty.</b> A free hobby tool, provided as is; you use it at your own risk.</li>
+      <li><b>Notifications.</b> A watch runs in this page, so it only works while the page stays open. On a phone it may stop when the screen is off or the browser is in the background.</li>
+      <li><b>Privacy.</b> No accounts, no cookies, no tracking. Your places are saved only in this browser, and the estimate and the watch are computed on your device. An address search is sent to Photon (Komoot), and the map pictures come from OpenStreetMap's servers.</li>
+      <li><b>Credits.</b> Radar: Israel Meteorological Service. Map and address data: © OpenStreetMap contributors; address search by Photon (Komoot); map library: Leaflet.</li>
+    </ul>
+  </details>
+  <div class="foot">Estimate only: it can be wrong. Not for safety decisions; for official forecasts and warnings see <a href="https://ims.gov.il" rel="noopener" target="_blank">ims.gov.il</a>.</div>
+</div>
+<div class="toast" id="toast" hidden><span id="toastmsg"></span><button id="toastbtn" hidden>Undo</button></div>
+
+<!-- Places sheet: list (manage) → search (address suggestions / current location / map) → details (nickname + kind) -->
+<div class="scrim" id="scrim" hidden></div>
+<section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheettitle" hidden>
+  <div class="sheethead">
+    <button class="iconbtn" id="sheetback" aria-label="Back" hidden>←</button>
+    <h2 id="sheettitle">Places</h2>
+    <button class="iconbtn" id="sheetclose" aria-label="Close">✕</button>
+  </div>
+  <div class="sheetbody" id="v-list">
+    <button class="prow add" id="addplace"><span class="pic">＋</span><span><b>Add a place</b><small>Search an address or use where you are</small></span></button>
+    <ul class="plist" id="plist"></ul>
+  </div>
+  <div class="sheetbody" id="v-search" hidden>
+    <div class="searchbox"><span aria-hidden="true">🔍</span><input id="q" type="search" dir="auto" autocomplete="off" enterkeyhint="search"
+      placeholder="Search an address or a place" aria-label="Search an address" aria-controls="results"><button class="iconbtn sm" id="qclear" aria-label="Clear" hidden>✕</button></div>
+    <ul class="plist" id="results" role="listbox" aria-label="Suggestions"></ul>
+    <ul class="plist" id="quick">
+      <li><button class="prow" id="usehere"><span class="pic">📍</span><span><b>Use my current location</b><small>Where this device is now</small></span></button></li>
+      <li><button class="prow" id="usemap"><span class="pic">🗺️</span><span><b>Choose on the map</b><small>Tap the spot on the radar map</small></span></button></li>
+    </ul>
+    <div class="note">Address search: © OpenStreetMap contributors, by Photon (Komoot). If the house isn't found, pick the street and move the pin.</div>
+  </div>
+  <div class="sheetbody" id="v-details" hidden>
+    <div class="picked"><span class="pic" id="dpic">📍</span><span><b id="daddr" dir="auto"></b><small id="dcoord"></small></span>
+      <button class="btn sm" id="dchange">Change</button></div>
+    <label class="field">Name<input id="dname" dir="auto" maxlength="30" placeholder="e.g. Mom's, Gym, Park" autocomplete="off"></label>
+    <div class="field">Type
+      <div class="seg" id="dkind">
+        <button data-v="home">🏠 Home</button><button data-v="work">💼 Work</button><button data-v="other">⭐ Other</button>
+      </div>
+    </div>
+    <div class="note" id="dnote"></div>
+    <div class="note">Saved in this browser only.</div>
+    <div class="sheetactions">
+      <button class="btn danger" id="ddelete" hidden>Delete</button>
+      <button class="btn pri" id="dsave">Save</button>
+    </div>
+  </div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+"use strict";
+const FEED = String(window.RAIN_FEED || "feed").replace(/\/$/, "");
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const DIRS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+const MIN = 60000;
+
+// ── radar geometry and limits (bounds from IMS's own map code; the image is Web-Mercator)
+const N = 34.5318966003582659, E = 37.864813247553009, S_ = 29.4468656950938161, W = 31.7662931774178858;
+const BOUNDS = [[N, E], [S_, W]];
+const ISRAEL = { s: 29.4, w: 34.2, n: 33.4, e: 35.95 };   // where a place may be: the area the radar covers well
+const HORIZON = 120, HISTORY = 120, STALE_MIN = 20;       // minutes: estimate ahead, observed behind, "radar is late"
+const LEVELS = [0.1, 0.2, 0.7, 1.2, 2];
+const LEVEL_NAME = { 0.1: "faintest drizzle", 0.2: "faint drizzle", 0.7: "light drizzle", 1.2: "light rain", 2: "rain" };
+const merc = (lat) => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+const toPx = (lat, lon, size) => [(lon - W) / (E - W) * size, (merc(N) - merc(lat)) / (merc(N) - merc(S_)) * size];
+const kmPerPx = (size, lat = 32) => (E - W) / size * 111.32 * Math.cos(lat * Math.PI / 180);
+const confidence = (lead) => lead <= 30 ? "high" : lead <= 60 ? "medium" : "low";
+const inIsrael = (lat, lon) => lat >= ISRAEL.s && lat <= ISRAEL.n && lon >= ISRAEL.w && lon <= ISRAEL.e;
+
+// ── time: the feed's frame ids are Israel local time; everything is shown in Israel time, wherever the visitor is
+const IL = "Asia/Jerusalem";
+const hmFmt = new Intl.DateTimeFormat("en-GB", { timeZone: IL, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const partsFmt = new Intl.DateTimeFormat("en-GB", { timeZone: IL, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const hm = (ms) => ms == null ? "" : hmFmt.format(ms);
+const mins = (ms) => Math.round((ms - Date.now()) / MIN);
+function ilOffset(ms) {            // Israel's offset from UTC at that instant, in ms
+  const p = Object.fromEntries(partsFmt.formatToParts(ms).filter((x) => x.type !== "literal").map((x) => [x.type, +x.value]));
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - Math.floor(ms / MIN) * MIN;
+}
+function idToMs(id) {              // "YYYYMMDDHHMM" (Israel) → epoch ms
+  const wall = Date.UTC(+id.slice(0, 4), +id.slice(4, 6) - 1, +id.slice(6, 8), +id.slice(8, 10), +id.slice(10, 12));
+  return wall - ilOffset(wall - 2 * 3600e3);
+}
+
+// ── what this browser remembers (and nothing else does). No place is ever preset.
+const KEY = "nimbus-gap.v1";
+const cfg = { places: [], where: null, walk: 25, span: 60, radius: 1.2, drizzle_ok: true, dry_max: 0.7, watch: null };
+try { Object.assign(cfg, JSON.parse(localStorage.getItem(KEY) || "{}")); } catch {}
+if (!Array.isArray(cfg.places)) cfg.places = [];
+if (!LEVELS.includes(cfg.dry_max)) cfg.dry_max = 0.7;
+const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch {} };
+
+const ui = { here: null, editing: false };
+const KIND_IC = { home: "🏠", work: "💼", other: "⭐" };
+const KIND_ORDER = { home: 0, work: 1, other: 2 };
+const DEF_NAME = { home: "Home", work: "Work" };
+const places = () => cfg.places.slice().sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
+const placeById = (id) => cfg.places.find((p) => p.id === id) || null;
+const sel = () => cfg.where === "here" ? null : placeById(cfg.where);
+if (cfg.where === "here" || !sel()) cfg.where = places()[0]?.id || null;   // "my location" is asked for again each visit
+function point() {
+  if (cfg.where === "here") return ui.here;
+  const p = sel();
+  return p ? { lat: p.lat, lon: p.lon } : null;
+}
+function placeName(id = cfg.where) {
+  if (id === "here") return "your location";
+  const p = placeById(id);
+  return !p ? "" : p.kind === "other" ? p.name : p.name.toLowerCase() === p.kind ? p.kind : p.name;
+}
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+function setWhere(id) { cfg.where = id; persist(); }
+const limit = () => cfg.drizzle_ok ? cfg.dry_max : 0;
+
+function toast(msg, undo) {        // undo: a function → an Undo button for a few seconds
+  const t = $("toast"), b = $("toastbtn");
+  $("toastmsg").textContent = msg; t.hidden = false; b.hidden = !undo;
+  b.onclick = undo ? () => { t.hidden = true; undo(); } : null;
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, undo ? 7000 : 3500);
+}
+
+// ── the radar: frames from the feed, decoded to rain classes; motion; per-point series
+// A frame is kept as one byte per pixel: 0 = dry, i + 1 = class i of the colour bar (VALS gives its mm/h).
+const R = { frames: new Map(), bar: "", cols: [], VALS: new Float32Array(1), LOG: new Float32Array(1), lut: new Map(),
+  pairs: new Map(), model: null, error: "", fetched: 0 };
+let canvas = null;
+
+function setColorbar(bar) {
+  const key = JSON.stringify(bar);
+  if (key === R.bar) return;
+  R.bar = key;
+  R.cols = bar.map(([c]) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)));
+  R.VALS = Float32Array.from([0, ...bar.map(([, v]) => v)]);
+  R.LOG = R.VALS.map((v) => Math.log1p(v));
+  R.lut.clear(); R.pairs.clear();
+  for (const f of R.frames.values()) f.idx = null;      // decoded with the old bar: decode again
+}
+async function decode(blob) {
+  const bmp = await createImageBitmap(blob, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+  const size = bmp.width;
+  canvas = canvas || document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.clearRect(0, 0, size, size); ctx.drawImage(bmp, 0, 0); bmp.close?.();
+  const px = new Uint32Array(ctx.getImageData(0, 0, size, size).data.buffer);   // little-endian: 0xAABBGGRR
+  const idx = new Uint8Array(size * size);
+  for (let i = 0; i < px.length; i++) {
+    const v = px[i];
+    if (v >>> 24 < 128) continue;
+    const rgb = v & 0xffffff;
+    let k = R.lut.get(rgb);
+    if (k === undefined) {                                // nearest colour-bar class
+      const r = v & 255, g = (v >> 8) & 255, b = (v >> 16) & 255;
+      let best = Infinity;
+      R.cols.forEach(([cr, cg, cb], j) => { const d = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2; if (d < best) { best = d; k = j + 1; } });
+      R.lut.set(rgb, k);
+    }
+    idx[i] = k;
+  }
+  return { idx, size };
+}
+
+async function refresh() {         // pull the listing, fetch and decode the frames we don't have, drop the old ones
+  const r = await fetch(`${FEED}/latest.json`, { cache: "no-cache" });
+  if (!r.ok) throw new Error(`radar feed: HTTP ${r.status}`);
+  const d = await r.json();
+  setColorbar(d.colorbar);
+  R.fetched = Date.parse(d.fetched) || Date.now();
+  const want = new Set(d.frames.map((f) => f.id));
+  for (const [id, f] of R.frames) if (!want.has(id)) { URL.revokeObjectURL(f.url); R.frames.delete(id); }
+  for (const key of R.pairs.keys()) if (!key.split(">").every((id) => want.has(id))) R.pairs.delete(key);
+  await Promise.all(d.frames.map(async ({ id }) => {
+    let f = R.frames.get(id);
+    try {
+      if (!f) {
+        const fr = await fetch(`${FEED}/frame/${id}.png`);
+        if (!fr.ok) return;
+        const blob = await fr.blob();
+        f = { id, t: idToMs(id), blob, url: URL.createObjectURL(blob) };
+        R.frames.set(id, f);
+      }
+      if (!f.idx) Object.assign(f, await decode(f.blob));
+    } catch (e) { console.warn("frame", id, e); }
+  }));
+}
+
+const pause = () => new Promise((ok) => setTimeout(ok, 0));
+async function buildModel() {      // latest frame + motion; rebuilt only when the set of frames changes
+  const since = Date.now() - (HISTORY + 15) * MIN;
+  const arrs = [...R.frames.values()].filter((f) => f.idx && f.t >= since).sort((a, b) => a.t - b.t);
+  if (!arrs.length) { R.model = null; return; }
+  const last = arrs[arrs.length - 1], sig = arrs.map((f) => f.id).join();
+  if (R.model?.sig === sig) return;
+  const size = last.size, kpp = kmPerPx(size);
+  const [vy, vx, pairs] = await motion(arrs, size, kpp);
+  R.model = { sig, t: last.t, last, size, kpp, frames: arrs, vy, vx, pairs,
+    kmh: Math.round(Math.hypot(vx, vy) * kpp * 60), toward: Math.round((Math.atan2(vx, -vy) * 180 / Math.PI + 360) % 360) };
+}
+
+// Motion: block matching between frames ~15 min apart (2x downsampled, ±RR px) on a window around the image centre;
+// the median of the last few pairs. Pixels wet in ≥90% of the recent frames are left out (static ground clutter).
+async function motion(arrs, size, kpp, gap = 15, RR = 20, ds = 2, halfKm = 120) {
+  if (arrs.length < 4) return [0, 0, 0];
+  const c = Math.floor(Math.floor(size / 2) / ds), h = Math.floor(halfKm / kpp / ds);
+  const o = c - h - RR, w = 2 * (h + RR);               // the part of the downsampled image the search can touch
+  if (o < 0 || o + w > Math.floor(size / ds)) return [0, 0, 0];
+  const recent = arrs.slice(-24), wet = new Uint8Array(w * w);
+  for (const f of recent) for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) if (f.idx[(o + y) * ds * size + (o + x) * ds]) wet[y * w + x]++;
+  const clutter = 0.9 * recent.length - 1e-9;
+  const regions = new Map();
+  const region = (f) => {
+    if (!regions.has(f.id)) {
+      const g = new Float32Array(w * w);
+      for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) if (wet[y * w + x] < clutter) g[y * w + x] = R.LOG[f.idx[(o + y) * ds * size + (o + x) * ds]];
+      regions.set(f.id, g);
+    }
+    return regions.get(f.id);
+  };
+  const vs = [];
+  for (let j = arrs.length - 1; j > 0 && vs.length < 5; j--) {
+    let k = -1;
+    for (let i = 0; i < j; i++) if (Math.abs((arrs[j].t - arrs[i].t) / MIN - gap) <= 2) k = i;
+    if (k < 0) continue;
+    const key = `${arrs[k].id}>${arrs[j].id}`;
+    let res = R.pairs.get(key);
+    if (res === undefined) { res = match(region(arrs[k]), region(arrs[j]), w, 2 * h, RR); R.pairs.set(key, res); await pause(); }
+    if (!res) continue;
+    const dt = (arrs[j].t - arrs[k].t) / MIN;
+    vs.push([res[0] * ds / dt, res[1] * ds / dt]);
+  }
+  if (!vs.length) return [0, 0, 0];
+  const med = (i) => { const s = vs.map((v) => v[i]).sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  return [med(0), med(1), vs.length];
+}
+function match(a, b, w, n, RR) {   // the shift (dy, dx) of a that best matches b on the n×n centre window; null = too little rain
+  let wa = 0, wb = 0;
+  for (let i = 0; i < n; i++) { const r0 = (i + RR) * w + RR; for (let j = 0; j < n; j++) { if (a[r0 + j] > 0) wa++; if (b[r0 + j] > 0) wb++; } }
+  if (wa < 150 || wb < 150) return null;
+  let best = Infinity, bdy = 0, bdx = 0;
+  for (let dy = -RR; dy <= RR; dy++) for (let dx = -RR; dx <= RR; dx++) {
+    let sum = 0;
+    for (let i = 0; i < n && sum < best; i++) {
+      const ra = (i + RR - dy) * w + RR - dx, rb = (i + RR) * w + RR;
+      for (let j = 0; j < n; j++) sum += Math.abs(a[ra + j] - b[rb + j]);
+    }
+    if (sum < best) { best = sum; bdy = dy; bdx = dx; }
+  }
+  return [bdy, bdx];
+}
+
+function sample(idx, size, x, y, r) {   // 95th percentile of the rain classes in a disk of r px around (x, y)
+  r = Math.max(r, 1);
+  const x0 = Math.max(0, Math.trunc(x - r)), x1 = Math.min(size, Math.trunc(x + r) + 2);
+  const y0 = Math.max(0, Math.trunc(y - r)), y1 = Math.min(size, Math.trunc(y + r) + 2);
+  if (x0 >= x1 || y0 >= y1) return 0;
+  const v = [];
+  for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) if ((xx - x) ** 2 + (yy - y) ** 2 <= r * r) v.push(R.VALS[idx[yy * size + xx]]);
+  if (!v.length) return 0;
+  v.sort((p, q) => p - q);
+  const pos = 0.95 * (v.length - 1), lo = Math.floor(pos);
+  return lo + 1 < v.length ? v[lo] + (v[lo + 1] - v[lo]) * (pos - lo) : v[lo];
+}
+function series(lat, lon, radiusKm) {   // observed (last 2 h) + estimate (next 2 h, per minute) at a point, in mm/h
+  const m = R.model;
+  if (!m) return null;
+  const [x, y] = toPx(lat, lon, m.size), r = radiusKm / m.kpp;
+  const observed = m.frames.filter((f) => f.t >= m.t - HISTORY * MIN).map((f) => [f.t, sample(f.idx, m.size, x, y, r)]);
+  const forecast = [];
+  for (let k = 0; k <= HORIZON; k++)     // the latest frame, looked at upstream; the disk grows 1 km per 20 min of lead
+    forecast.push([m.t + k * MIN, sample(m.last.idx, m.size, x - m.vx * k, y - m.vy * k, r + k / 20 / m.kpp)]);
+  return { t0: m.t, observed, forecast };
+}
+function findSlot(s, start, walk, dryMax, latestStart) {   // first stretch of `walk` minutes at or under dryMax
+  const fc = s.forecast.filter(([t]) => t >= start - MIN);
+  for (let i = 0; i + walk <= fc.length; i++) {
+    const t = fc[i][0];
+    if (latestStart && t > latestStart) return null;
+    let ok = true, peak = 0;
+    for (let j = i; j < i + walk; j++) { if (fc[j][1] > dryMax) { ok = false; break; } peak = Math.max(peak, fc[j][1]); }
+    if (!ok) continue;
+    let j = i + walk;
+    while (j < fc.length && fc[j][1] <= dryMax) j++;
+    const lead = Math.max(0, Math.round((t - s.t0) / MIN)), st = Math.max(t, start);
+    return { start: st, end: st + walk * MIN, dry_until: j < fc.length ? fc[j][0] : null, lead_min: lead,
+      confidence: confidence(lead + Math.floor(walk / 2)), peak, label: `${hm(st)}–${hm(st + walk * MIN)}` };
+  }
+  return null;
+}
+
+// ── state for the page: recomputed every minute and on every change; the radar itself changes every 5 min
+let S = { radar: null };
+function compute() {
+  const m = R.model, p = point(), now = Date.now();
+  S = { radar: m && { t: m.t, age: Math.round((now - m.t) / MIN), kmh: m.kmh, toward: m.toward, pairs: m.pairs },
+    stale: !!m && (now - m.t) / MIN > STALE_MIN };
+  if (!m || !p) return;
+  const s = series(p.lat, p.lon, cfg.radius);
+  S.observed = s.observed; S.forecast = s.forecast;
+  const cur = s.forecast.find(([t]) => t >= now - MIN);
+  S.now_mmh = cur ? Math.round(cur[1] * 10) / 10 : null;
+  S.slot = findSlot(s, now, cfg.walk, limit(), now + cfg.span * MIN);
+}
+function update() { compute(); render(); }
+
+function describe(mm) {
+  if (mm == null) return ["❔", "No radar reading"];
+  if (mm <= 0) return ["🌤️", "Dry"];
+  if (mm <= 1) return ["🌦️", "Light drizzle"];
+  if (mm <= 4) return ["🌧️", `Rain (${mm} mm/h)`];
+  return ["⛈️", `Heavy rain (${mm} mm/h)`];
+}
+// what a slot holds besides dry minutes ("" = fully dry); "Dry" is only ever said of a fully dry slot
+const wetNote = (s) => !s?.peak ? "" : s.peak <= 0.7 ? "🌦️ light drizzle at times" : "🌧️ light rain at times";
+const slotWord = (s) => wetNote(s) ? "Clear" : "Dry";
+
+function render() {
+  const r = S.radar, line = $("radarline");
+  line.className = "sub" + (S.stale || R.error ? " err" : "");
+  line.textContent = !r ? (R.error || "Loading radar…") :
+    `Radar ${hm(r.t)} (${r.age} min ago)` + (r.kmh >= 3 && r.pairs ? ` · rain moving ${DIRS[Math.round(r.toward / 45) % 8]} at ${r.kmh} km/h` : "") +
+    (S.stale ? " · late, estimate unreliable" : "") + (R.error ? ` · ${R.error}` : "");
+  renderPlaces();
+  $("walk").textContent = `${cfg.walk} min`;
+  for (const b of $("span").children) b.setAttribute("aria-pressed", String(+b.dataset.v === cfg.span));
+  const dz = cfg.drizzle_ok, lv = cfg.dry_max;
+  $("drizzle").checked = dz; $("lvlrow").hidden = !dz;
+  for (const b of $("lvl").children) b.setAttribute("aria-pressed", String(+b.dataset.v === lv));
+  $("lvlnote").textContent = (dz ? `Clear slots may have up to ${lv} mm/h (${LEVEL_NAME[lv]}); they say so when they do.` : "Only fully dry slots count.") +
+    (cfg.watch?.active ? " The running watch keeps the setting it started with." : "");
+  $("limitlbl").textContent = dz ? `dashed = allowed up to ${lv} mm/h` : "";
+  $("drizzlesum").textContent = dz ? `🌦️ Drizzle counts as clear: up to ${lv} mm/h (${LEVEL_NAME[lv]}) · change` : "☀️ Fully dry only: drizzle doesn't count · change";
+  $("radius").value = cfg.radius; $("radiusv").textContent = `${cfg.radius} km`;
+  $("editpin").hidden = !sel() && !ui.editing;
+  $("editpin").textContent = ui.editing ? "Tap the map… (cancel)" : `Move the ${placeName()} pin`;
+
+  const p = point();
+  const ready = !!(p && S.forecast);
+  $("chartempty").hidden = ready;
+  if (!ready) { chart(); $("slotline").textContent = ""; }   // the empty plot (time axis + allowed level) until there is a place
+  $("charttitle").innerHTML = p ? `Rain at <span dir="auto">${esc(placeName())}</span>: last hour and next two` : "Rain: last hour and next two";
+  $("chartempty").textContent = !p ? "Choose a place above and its rain timeline and next clear slot appear here." :
+    R.error ? "The radar feed can't be reached right now." : "Reading the radar…";
+  if (!p) {                           // nothing is preset: the visitor chooses where to look
+    $("nowic").textContent = "📍"; $("nowbig").textContent = "Where should we check?";
+    $("nowsub").innerHTML = `Pick a spot in Israel to see when the rain leaves a gap.
+      <div class="firstrun"><button class="btn pri" data-first="here">📍 Use my location</button>
+      <button class="btn" data-first="search">🔍 Search an address</button><button class="btn" data-first="map">🗺️ Pick on the map</button></div>`;
+  } else if (!S.forecast) {
+    $("nowic").textContent = R.error ? "⚠️" : "⏳"; $("nowbig").textContent = R.error ? "Radar unavailable" : "Reading the radar…";
+    $("nowsub").textContent = R.error ? "The radar feed can't be reached right now. It will be tried again in a minute." : "";
+  } else {
+    const [ic, txt] = describe(S.now_mmh);
+    $("nowic").textContent = ic; $("nowbig").textContent = `${txt} now`;
+    const s = S.slot, note = wetNote(s);
+    $("nowsub").textContent = S.stale ? "The radar is late, so this may be out of date." :
+      !s ? `No clear ${cfg.walk}-min window in the next ${cfg.span} min` :
+      mins(s.start) <= 2 ? `Good to go: ${note ? "no real rain" : "dry"} until ${s.dry_until ? "~" + hm(s.dry_until) : "past the estimate"}` + (note ? ` · ${note}` : "") :
+      `Next ${slotWord(s).toLowerCase()} slot in ${mins(s.start)} min`;
+    $("slotline").innerHTML = s ? `${slotWord(s)} slot <b>${s.label}</b>` + (note ? ` · ${note}` : "") + ` · confidence ${s.confidence}` +
+      (s.dry_until ? ` · rain again ~${hm(s.dry_until)}` : "") : `No ${cfg.walk}-min clear slot within ${cfg.span} min.`;
+    chart();
+  }
+  renderWatch(); renderMap();
+}
+$("nowsub").onclick = (e) => {
+  const v = e.target.closest("[data-first]")?.dataset.first;
+  if (v === "here") useHere();
+  if (v === "search") openSheet("search", { kind: "home" });
+  if (v === "map") { sh.draft = { kind: "home" }; pickOnMap("new"); }
+};
+
+// ── watching: runs in this page (every minute, on each new look at the radar); nothing is sent anywhere
+//   - the first clear window of the walk's length that starts before the watch ends → one notification;
+//   - after that only when it changes: gone for 2 radar frames in a row, or moved by 10+ minutes either way;
+//     during the walk, one heads-up if rain is now due before it ends;
+//   - it ends at its end time (a notification if nothing was found), when the notified walk is over, or on Done.
+const SHIFT_MIN = 10, bare = (s) => s.replace(/^\S+ /, "");
+async function notify(w, title, body) {
+  w.events = (w.events || []).concat({ at: Date.now(), title, body }).slice(-20);
+  toast(`${title}: ${body}`);
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    const opt = { body, tag: "rain-watch", renotify: true };
+    reg ? await reg.showNotification(title, opt) : new Notification(title, opt);
+  } catch (e) { console.warn("notification", e); }
+}
+function slotText(s, t) {          // notification title + body. "Dry" only when the slot is fully dry
+  const note = bare(wetNote(s));
+  if (s.start <= t + 2 * MIN) {
+    const what = note ? "no real rain" : "dry";
+    return ["✅ Go now", (s.dry_until ? `${what} until ~${hm(s.dry_until)}` : `${what} for the next while`) + (note ? ` · ${note}` : "") + ` (confidence ${s.confidence})`];
+  }
+  return [`✅ ${note ? "Clear" : "Dry"} slot ${s.label}`, `in ${Math.round((s.start - t) / MIN)} min` + (note ? ` · ${note}` : "") +
+    ` · confidence ${s.confidence}` + (s.dry_until ? ` · rain again ~${hm(s.dry_until)}` : "")];
+}
+function evaluate(w, t) {          // advance the watch; false = it has ended
+  const m = R.model;
+  if (!m || (t - m.t) / MIN > STALE_MIN) {
+    w.status = "radar data is late; waiting for a fresh image";
+    if (t >= w.until) { notify(w, "🌧️ Stopped watching", "The radar feed was late, so no slot could be checked."); return false; }
+    return true;
+  }
+  const s = series(w.lat, w.lon, w.radius), notified = w.slot ? w.slot.start : null;
+  if (notified && notified <= t) {                       // the notified walk is under way or over
+    if (t >= w.slot.end) { w.status = "walk window over"; return false; }
+    const rain = s.forecast.find(([ft, v]) => ft >= t && ft < w.slot.end && v > w.dry_max);
+    if (rain && !w.warned) { w.warned = true; notify(w, "☔ Heads-up", `rain now due ~${hm(rain[0])}, before the walk window ends.`); }
+    w.status = `walk window ${w.slot.label}`;
+    return true;
+  }
+  const found = findSlot(s, t, w.walk, w.dry_max, w.until);
+  if (found && !notified) { w.slot = found; w.miss = 0; notify(w, ...slotText(found, t)); }
+  else if (notified && !found) {
+    if (w.miss_frame !== m.t) { w.miss_frame = m.t; w.miss = (w.miss || 0) + 1; }
+    if (w.miss >= 2) { w.slot = null; w.miss = 0; notify(w, "☔ Slot cancelled", `rain moved in. Still watching until ${hm(w.until)}.`); }
+  } else if (found && notified) {
+    w.miss = 0;
+    if (Math.abs(found.start - notified) >= SHIFT_MIN * MIN) {
+      const later = found.start > notified, [title, body] = slotText(found, t);
+      w.slot = found;
+      notify(w, (later ? "⏩ Slot moved: " : "⏪ Earlier slot: ") + bare(title), body);
+    }
+  }
+  if (t >= w.until) {
+    if (!w.slot) notify(w, "🌧️ No clear slot", `no clear ${w.walk}-min window by ${hm(w.until)}. Stopped watching.`);
+    w.status = "watch time over";
+    return false;
+  }
+  w.status = w.slot ? `slot ${w.slot.label}` : "watching for a clear window";
+  return true;
+}
+function watchTick() {
+  const w = cfg.watch;
+  if (!w?.active) return;
+  const t = Date.now();
+  if (!evaluate(w, t)) { w.active = false; w.ended = t; }
+  persist();
+}
+function renderWatch() {
+  const w = cfg.watch, box = $("watch"), on = !!w?.active;
+  $("go").hidden = $("controls").hidden = on;
+  $("go").disabled = !point() || !S.forecast;
+  if (!w || !(on || w.ended > Date.now() - 60 * MIN)) { box.hidden = true; return; }
+  box.hidden = false;
+  $("done").hidden = !on;
+  box.querySelector("h2").textContent = on ? `Watching until ${hm(w.until)}` : "Watch ended";
+  $("wst").textContent = w.slot ? `✅ ${slotWord(w.slot)} slot ${w.slot.label}${wetNote(w.slot) ? " · " + wetNote(w.slot) : ""}` : on ? "⏳ Looking for a clear window…" : "No slot was found";
+  $("wsub").textContent = `${w.place_name} · ${w.walk}-min walk · ${w.status || "starting"}` + (w.slot ? ` · confidence ${w.slot.confidence}` : "");
+  $("wevents").innerHTML = (w.events || []).slice().reverse().map((e) => `<li><time>${hm(e.at)}</time><b>${esc(e.title)}</b> ${esc(e.body)}</li>`).join("");
+  const perm = "Notification" in window ? Notification.permission : "unsupported";
+  $("wnote").textContent = !on ? "" : (perm === "granted" ? "You'll get a notification on this device. " : "Notifications are off in this browser, so alerts only show on this page. ") +
+    "Keep this page open: the watch runs here, and on a phone it may stop when the screen is off.";
+}
+$("go").onclick = async () => {
+  const p = point(); if (!p) return;
+  if ("Notification" in window && Notification.permission === "default") { try { await Notification.requestPermission(); } catch {} }
+  try { await navigator.serviceWorker?.register("sw.js"); } catch (e) { console.warn("service worker", e); }
+  const t = Date.now();
+  cfg.watch = { ...p, radius: cfg.radius, walk: cfg.walk, dry_max: limit(), place_name: cfg.where === "here" ? "your location" : sel().name,
+    started: t, until: t + cfg.span * MIN, active: true, events: [] };
+  watchTick(); update();
+  if (cfg.watch.active && !cfg.watch.events.length) toast(`Watching for ${cfg.span} min`);
+};
+$("done").onclick = () => {
+  const w = cfg.watch;
+  if (w?.active) { w.active = false; w.ended = Date.now(); w.status = "done"; persist(); }
+  toast("Stopped watching"); update();
+};
+
+function renderPlaces() {
+  const chip = (id, label) => `<button class="chip" data-v="${esc(id)}" aria-pressed="${cfg.where === id}" dir="auto">${esc(label)}</button>`;
+  $("where").innerHTML = places().map((p) => chip(p.id, `${KIND_IC[p.kind]} ${p.name}`)).join("") + chip("here", "📍 My location") +
+    `<button class="chip ghost" data-act="add" aria-label="Add a place">＋ Add</button>` +
+    (cfg.places.length ? `<button class="chip ghost" data-act="edit" aria-label="Edit places">✎</button>` : "");
+}
+
+function chart() {
+  const svg = $("chart"), Wd = 600, H = 120, top = 8, bot = 18, now = Date.now();
+  const obs = (S.observed || []).filter(([t]) => t >= now - 60 * MIN), fc = (S.forecast || []).filter(([t]) => t >= now - 2 * MIN);
+  const t0 = now - 60 * MIN, t1 = now + 120 * MIN;
+  const x = (t) => (t - t0) / (t1 - t0) * Wd;
+  const y = (mm) => H - bot - Math.min(1, Math.log1p(mm) / Math.log1p(30)) * (H - bot - top);
+  const css = getComputedStyle(document.documentElement), col = (v) => css.getPropertyValue(v).trim();
+  let g = "";
+  if (S.slot && S.forecast) g += `<rect x="${x(S.slot.start)}" y="${top}" width="${x(S.slot.end) - x(S.slot.start)}" height="${H - bot - top}" fill="${col("--dry-soft")}" stroke="${col("--dry")}" rx="4"/>`;
+  const bar = (t, mm, w, c) => mm > 0 ? `<rect x="${x(t)}" y="${y(mm)}" width="${w}" height="${H - bot - y(mm)}" fill="${c}"/>` : "";
+  for (const [t, mm] of obs) g += bar(t, mm, 5 * Wd / 180 - 1, col("--faint"));
+  for (const [t, mm] of fc) g += bar(t, mm, Wd / 180 + .4, col("--rain"));
+  if (cfg.drizzle_ok) g += `<line x1="0" x2="${Wd}" y1="${y(cfg.dry_max)}" y2="${y(cfg.dry_max)}" stroke="${col("--muted")}" stroke-dasharray="4 4" stroke-width="1"/>`;
+  g += `<line x1="${x(now)}" x2="${x(now)}" y1="0" y2="${H - bot}" stroke="${col("--fg")}" stroke-width="1.5"/>`;
+  g += `<line x1="0" x2="${Wd}" y1="${H - bot}" y2="${H - bot}" stroke="${col("--line-strong")}"/>`;
+  for (let m = -60; m <= 120; m += 30)
+    g += `<text x="${(m + 60) / 180 * Wd}" y="${H - 4}" font-size="11" fill="${col("--muted")}" text-anchor="${m === -60 ? "start" : m === 120 ? "end" : "middle"}">${m === 0 ? "now" : hm(now + m * MIN)}</text>`;
+  svg.innerHTML = g;
+}
+
+// ── map: pin + radius, and the radar animation
+let map, marker, circle, framesShown = "";
+function renderMap() {
+  if (!window.L) return;
+  if (!map) {
+    map = L.map("map", { zoomControl: true, attributionControl: true }).setView([31.6, 35.0], 7);   // the whole country: no preset spot
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 16, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · radar: IMS' }).addTo(map);
+    map.on("click", (e) => { if (ui.editing) mapTap(e.latlng.lat, e.latlng.lng); });
+  }
+  const p = point();
+  if (p) {
+    const ll = [p.lat, p.lon];
+    if (!marker) { marker = L.marker(ll).addTo(map); circle = L.circle(ll, { radius: cfg.radius * 1000, color: "#0e7490", weight: 2, fillOpacity: .08 }).addTo(map); map.setView(ll, 10); }
+    marker.setLatLng(ll); circle.setLatLng(ll); circle.setRadius(cfg.radius * 1000);
+  } else if (marker) { map.removeLayer(marker); map.removeLayer(circle); marker = circle = null; }
+  const sig = R.model?.sig || "";
+  if (sig !== framesShown) { framesShown = sig; syncFrames(); } else refreshNow();
+}
+
+// real frames of the last 2 h (one overlay each, switched by opacity) + estimated frames: the latest one shifted along
+// the motion (drawn here, not by IMS)
+const FC_STEPS = [10, 20, 30, 45, 60];
+const P = { items: [], i: -1, playing: true, timer: null, past: new Map(), fc: [], motion: null, last: null, latest: 0 };
+function syncFrames() {
+  const m = R.model, want = new Map((m?.frames || []).filter((f) => f.t >= m.t - HISTORY * MIN).map((f) => [f.id, f]));
+  for (const [id, it] of P.past) if (!want.has(id)) { map.removeLayer(it.layer); P.past.delete(id); }
+  for (const [id, f] of want) if (!P.past.has(id)) P.past.set(id, { t: f.t, url: f.url, layer: L.imageOverlay(f.url, BOUNDS, { opacity: 0 }).addTo(map) });
+  const past = [...P.past.values()].sort((a, b) => a.t - b.t);
+  for (const it of P.fc) map.removeLayer(it.layer);
+  P.fc = [];
+  const last = past[past.length - 1];
+  P.last = last;
+  P.motion = m && m.pairs ? { dlat: -m.vy * (N - S_) / m.size, dlon: m.vx * (E - W) / m.size } : null;
+  if (last && P.motion) {
+    const age = Math.max(1, Math.round((Date.now() - last.t) / MIN));
+    for (const k of [age, ...FC_STEPS.filter((k) => k > age + 2)])
+      P.fc.push({ t: last.t + k * MIN, fc: k, now: k === age, layer: L.imageOverlay(last.url, shifted(k), { opacity: 0 }).addTo(map) });
+  }
+  const wasLatest = P.i < 0 || P.i === P.latest;
+  P.items = past.concat($("fcast").checked ? P.fc : P.fc.filter((x) => x.now));
+  P.latest = past.length - 1;
+  $("scrub").max = Math.max(0, P.items.length - 1);
+  show(wasLatest ? P.latest : Math.min(P.i, P.items.length - 1));
+  if (P.playing) schedule();
+}
+function shifted(k) {              // the radar image's bounds after k minutes along the motion
+  const dy = P.motion.dlat * k, dx = P.motion.dlon * k;
+  return [[N + dy, E + dx], [S_ + dy, W + dx]];
+}
+function refreshNow() {            // keep the "now" frame at the current minute (real frames only change every 5 min)
+  const it = P.fc.find((x) => x.now);
+  if (!it || !P.last) return;
+  const k = Math.max(1, Math.round((Date.now() - P.last.t) / MIN));
+  if (k === it.fc) return;
+  it.fc = k; it.t = P.last.t + k * MIN;
+  it.layer.setBounds(L.latLngBounds(shifted(k)));
+}
+function show(i) {
+  if (!P.items.length) { $("ftime").textContent = "no frames yet"; return; }
+  for (const it of [...P.past.values(), ...P.fc]) it.layer.setOpacity(0);
+  P.i = i;
+  const it = P.items[i];
+  it.layer.setOpacity(it.fc ? .55 : .75);
+  $("scrub").value = i;
+  const ago = Math.round((Date.now() - it.t) / MIN), el = $("ftime");
+  el.className = "ft" + (it.fc ? " fc" : "");
+  el.innerHTML = it.now ? `${hm(it.t)} <small>now (estimated)</small>` : it.fc ? `${hm(it.t)} <small>estimate +${-ago}′</small>` :
+    `${hm(it.t)} <small>${i === P.latest ? `latest · ${ago}′ ago` : `−${ago}′`}</small>`;
+}
+function schedule() {
+  clearTimeout(P.timer);
+  if (!P.playing || !P.items.length) return;
+  const end = P.i >= P.items.length - 1;
+  P.timer = setTimeout(() => { show(end ? 0 : P.i + 1); schedule(); }, end ? 1800 : P.i === P.latest ? 1200 : P.items[P.i].fc ? 700 : 400);
+}
+function setPlaying(on) {
+  P.playing = on; $("play").textContent = on ? "⏸" : "▶"; $("play").setAttribute("aria-label", on ? "Pause" : "Play");
+  on ? schedule() : clearTimeout(P.timer);
+}
+$("play").onclick = () => setPlaying(!P.playing);
+$("last").onclick = () => { setPlaying(false); if (P.items.length) show(P.latest); };
+$("nowbtn").onclick = () => {      // Now = the latest frame moved to this minute (needs motion; else the latest frame)
+  setPlaying(false); refreshNow();
+  const i = P.items.findIndex((x) => x.now);
+  if (i >= 0) show(i); else if (P.items.length) { show(P.latest); toast("No motion estimate yet: showing the latest frame"); }
+};
+$("scrub").oninput = (e) => { setPlaying(false); show(+e.target.value); };
+$("fcast").onchange = () => {
+  P.items = [...P.past.values()].sort((a, b) => a.t - b.t).concat($("fcast").checked ? P.fc : P.fc.filter((x) => x.now));
+  $("scrub").max = Math.max(0, P.items.length - 1); show(Math.min(Math.max(P.i, 0), P.items.length - 1)); schedule();
+};
+
+// ── address search and "what street is this" (Photon: OpenStreetMap data, no key; called straight from this browser)
+const PHOTON = "https://photon.komoot.io";
+const km = (a, b) => { const r = Math.PI / 180, x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) / 2 * r), y = (b.lat - a.lat) * r; return Math.hypot(x, y) * 6371; };
+async function geoSearch(q, near) {
+  const u = new URLSearchParams({ q: q.slice(0, 120), limit: 8, bbox: `${ISRAEL.w},${ISRAEL.s},${ISRAEL.e},${ISRAEL.n}` });
+  if (near) { u.set("lat", near.lat); u.set("lon", near.lon); }
+  const r = await fetch(`${PHOTON}/api/?${u}`);
+  if (!r.ok) throw new Error("Address search is unavailable right now");
+  const out = [], seen = new Set();
+  for (const f of (await r.json()).features || []) {
+    const pr = f.properties || {}, [lon, lat] = f.geometry.coordinates;
+    const street = [pr.street, pr.housenumber].filter(Boolean).join(" ");
+    const main = pr.name || street || pr.city || "";
+    const secondary = [pr.name ? street : "", pr.city || pr.county].filter((x) => x && x !== main).join(", ");
+    if (!main || seen.has(main + "|" + secondary) || !inIsrael(lat, lon)) continue;
+    seen.add(main + "|" + secondary);
+    out.push({ main, secondary, lat, lon, address: [main, secondary].filter(Boolean).join(", "), km: near ? Math.round(km(near, { lat, lon }) * 10) / 10 : null });
+  }
+  return out;
+}
+async function geoReverse(lat, lon) {
+  try {
+    const r = await fetch(`${PHOTON}/reverse?${new URLSearchParams({ lat, lon })}`);
+    const f = (await r.json()).features?.[0]?.properties || {};
+    return [[f.street || f.name, f.housenumber].filter(Boolean).join(" "), f.city].filter(Boolean).join(", ");
+  } catch { return ""; }
+}
+
+// ── places: all local. A change applies at once; deleting offers Undo.
+const newId = () => "p" + Math.random().toString(36).slice(2, 10);
+function savePlace(d) {            // home and work are one each (saving a new home replaces the old one)
+  const kind = KIND_IC[d.kind] ? d.kind : "other";
+  const old = d.id ? placeById(d.id) : null;
+  const id = kind !== "other" ? kind : old && old.kind === "other" ? old.id : newId();
+  const p = { id, name: String(d.name).trim().slice(0, 30), kind, lat: +(+d.lat).toFixed(5), lon: +(+d.lon).toFixed(5), address: String(d.address || "").slice(0, 200) };
+  cfg.places = cfg.places.filter((x) => x.id !== id && x.id !== d.id).concat(p);
+  persist();
+  return p;
+}
+function deletePlace(id) {
+  const p = placeById(id); if (!p) return;
+  const before = cfg.places.slice(), was = cfg.where;
+  cfg.places = cfg.places.filter((x) => x.id !== id);
+  if (cfg.where === id) cfg.where = places()[0]?.id || null;
+  persist();
+  if (sh.view === "list") renderList();
+  update();
+  toast(`Deleted ${p.name}`, () => { cfg.places = before; cfg.where = was; persist(); if (sh.view === "list") renderList(); update(); });
+}
+
+function locate(ok) {
+  if (!navigator.geolocation) return toast("Location isn't available in this browser");
+  toast("Getting your location…");
+  navigator.geolocation.getCurrentPosition((pos) => {
+    const { latitude: lat, longitude: lon } = pos.coords;
+    inIsrael(lat, lon) ? ok(lat, lon) : toast("The radar only covers Israel, and you seem to be outside it");
+  }, (err) => toast("Couldn't get your location: " + err.message), { enableHighAccuracy: true, timeout: 15000, maximumAge: 120000 });
+}
+function useHere() {
+  locate((lat, lon) => { ui.here = { lat, lon }; setWhere("here"); update(); map?.setView([lat, lon], 11); });
+}
+$("where").onclick = (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.act === "add") return openSheet("search", { kind: cfg.places.some((p) => p.kind === "home") ? "other" : "home" });
+  if (b.dataset.act === "edit") return openSheet("list");
+  const v = b.dataset.v; if (!v) return;
+  ui.editing = false;
+  if (v === "here") return useHere();
+  setWhere(v); update();
+  const p = point();
+  if (p && map) map.setView([p.lat, p.lon], Math.max(map.getZoom(), 10));
+};
+
+// map taps: "pin" = move the selected place's pin; "new" = choose a new place's spot for the sheet
+async function mapTap(lat, lon) {
+  if (!inIsrael(lat, lon)) return toast("Pick a spot inside Israel");
+  const mode = ui.editing; ui.editing = false;
+  const address = await geoReverse(lat, lon);
+  if (mode === "new") { render(); return openSheet("details", { ...sh.draft, lat, lon, address, name: sh.draft.name || DEF_NAME[sh.draft.kind] || "" }); }
+  const p = sel(); if (!p) return render();
+  const before = { ...p };
+  savePlace({ ...p, lat, lon, address });
+  update();
+  toast(`${cap(placeName())} pin moved`, () => { savePlace(before); update(); });
+}
+function pickOnMap(mode) {
+  ui.editing = mode; render();
+  toast(mode === "new" ? "Tap the map at the place" : `Tap the map where ${placeName()} is`);
+  $("map").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+$("editpin").onclick = () => { if (ui.editing) { ui.editing = false; render(); } else pickOnMap("pin"); };
+
+// ── the places sheet
+const sh = { view: null, from: null, draft: {}, results: [], seq: 0, timer: null, hi: -1 };
+function openSheet(view, draft) {
+  if (draft) sh.draft = { ...draft };
+  if (view === "search") { $("q").value = ""; sh.results = []; renderResults(); }
+  sh.from = sh.view; sh.view = view;
+  $("scrim").hidden = $("sheet").hidden = false; document.body.style.overflow = "hidden";
+  for (const v of ["list", "search", "details"]) $("v-" + v).hidden = v !== view;
+  $("sheetback").hidden = view === "list" || (view === "search" && sh.from !== "list" && sh.from !== "details");
+  $("sheettitle").textContent = view === "list" ? "Your places" : view === "search" ?
+    (sh.draft.id ? `Change address: ${sh.draft.name}` : sh.draft.kind === "home" ? "Add home" : sh.draft.kind === "work" ? "Add work" : "Add a place") :
+    sh.draft.id ? "Edit place" : "Save place";
+  if (view === "list") renderList();
+  if (view === "search") setTimeout(() => $("q").focus(), 60);
+  if (view === "details") renderDetails();
+}
+function closeSheet() {
+  $("scrim").hidden = $("sheet").hidden = true; document.body.style.overflow = ""; sh.view = null;
+  clearTimeout(sh.timer); sh.seq++;
+}
+$("sheetclose").onclick = $("scrim").onclick = closeSheet;
+$("sheetback").onclick = () => {
+  if (sh.view === "details") return openSheet(sh.draft.id ? "list" : "search");
+  openSheet(sh.view === "search" && sh.draft.lat != null ? "details" : "list");
+};
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && sh.view) closeSheet(); });
+
+function renderList() {
+  $("plist").innerHTML = cfg.places.length ? places().map((p) => `<li class="pline">
+      <button class="prow" data-edit="${esc(p.id)}"><span class="pic">${KIND_IC[p.kind]}</span>
+        <span><b dir="auto">${esc(p.name)}</b><small dir="auto">${esc(p.address || `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`)}</small></span></button>
+      <button class="iconbtn" data-del="${esc(p.id)}" aria-label="Delete ${esc(p.name)}">🗑</button></li>`).join("")
+    : `<li class="empty">No places yet.</li>`;
+}
+$("plist").onclick = (e) => {
+  const ed = e.target.closest("[data-edit]"), del = e.target.closest("[data-del]");
+  if (ed) openSheet("details", { ...placeById(ed.dataset.edit) });
+  if (del) deletePlace(del.dataset.del);
+};
+$("addplace").onclick = () => openSheet("search", { kind: cfg.places.some((p) => p.kind === "home") ? "other" : "home" });
+
+$("q").oninput = () => {           // search as you type: debounced, newest answer wins
+  const q = $("q").value.trim();
+  $("qclear").hidden = !q; $("quick").hidden = q.length >= 2;
+  clearTimeout(sh.timer);
+  if (q.length < 2) { sh.seq++; sh.results = []; return renderResults(); }
+  sh.timer = setTimeout(async () => {
+    const seq = ++sh.seq;
+    try {
+      const res = await geoSearch(q, point() || places()[0] || null);
+      if (seq !== sh.seq) return;
+      sh.results = res; sh.hi = -1; renderResults(res.length ? "" : "No matches. Try a street and city, or pick on the map.");
+    } catch (e) { if (seq === sh.seq) { sh.results = []; renderResults(e.message); } }
+  }, 350);
+};
+$("qclear").onclick = () => { $("q").value = ""; $("q").oninput(); $("q").focus(); };
+$("q").onkeydown = (e) => {
+  const n = sh.results.length;
+  if (e.key === "ArrowDown" && n) { e.preventDefault(); sh.hi = (sh.hi + 1) % n; renderResults(); }
+  else if (e.key === "ArrowUp" && n) { e.preventDefault(); sh.hi = (sh.hi - 1 + n) % n; renderResults(); }
+  else if (e.key === "Enter" && n) { e.preventDefault(); choose(sh.results[Math.max(0, sh.hi)]); }
+};
+function renderResults(msg) {
+  $("quick").hidden = $("q").value.trim().length >= 2;
+  $("results").innerHTML = sh.results.map((r, i) => `<li><button class="prow" role="option" aria-selected="${i === sh.hi}" data-i="${i}">
+      <span class="pic">📍</span><span><b dir="auto">${esc(r.main)}</b><small dir="auto">${esc(r.secondary)}</small></span>
+      <span class="km">${r.km != null ? r.km + " km" : ""}</span></button></li>`).join("") + (msg ? `<li class="empty">${esc(msg)}</li>` : "");
+}
+$("results").onclick = (e) => { const b = e.target.closest("[data-i]"); if (b) choose(sh.results[+b.dataset.i]); };
+function choose(r) {
+  const d = sh.draft;
+  openSheet("details", { ...d, lat: r.lat, lon: r.lon, address: r.address, suggest: r.main, name: d.id ? d.name : d.kind === "other" ? r.main : DEF_NAME[d.kind] });
+}
+$("usehere").onclick = () => locate(async (lat, lon) => {
+  const d = sh.draft;
+  openSheet("details", { ...d, lat, lon, address: await geoReverse(lat, lon), name: d.id ? d.name : d.kind === "other" ? "" : DEF_NAME[d.kind] });
+});
+$("usemap").onclick = () => { const d = sh.draft; closeSheet(); sh.draft = d; pickOnMap("new"); };
+
+function renderDetails() {
+  const d = sh.draft;
+  $("dpic").textContent = KIND_IC[d.kind] || "📍";
+  $("daddr").textContent = d.address || "Pinned spot";
+  $("dcoord").textContent = d.lat != null ? `${(+d.lat).toFixed(5)}, ${(+d.lon).toFixed(5)}` : "";
+  $("dname").value = d.name || "";
+  $("dname").placeholder = DEF_NAME[d.kind] || "e.g. Mom's, Gym, Park";
+  for (const b of $("dkind").children) b.setAttribute("aria-pressed", String(b.dataset.v === d.kind));
+  const clash = d.kind !== "other" && cfg.places.find((p) => p.kind === d.kind && p.id !== d.id);
+  $("dnote").textContent = clash ? `Replaces your current ${d.kind} (${clash.address || clash.name}).` : "";
+  $("ddelete").hidden = !d.id;
+  if (!d.id && d.kind === "other") setTimeout(() => { $("dname").focus(); $("dname").select(); }, 60);
+}
+$("dkind").onclick = (e) => {
+  const v = e.target.closest("button")?.dataset.v; if (!v) return;
+  const d = sh.draft, name = $("dname").value.trim();
+  d.name = !name || Object.values(DEF_NAME).includes(name) || name === d.suggest ? DEF_NAME[v] || d.suggest || "" : name;
+  d.kind = v; renderDetails();
+};
+$("dchange").onclick = () => openSheet("search");
+$("dsave").onclick = () => {
+  const d = sh.draft, name = $("dname").value.trim() || DEF_NAME[d.kind] || "";
+  if (!name) { toast("Give the place a name"); return $("dname").focus(); }
+  const p = savePlace({ ...d, name });
+  setWhere(p.id); closeSheet(); update();
+  toast(`${name} saved`);
+  map?.setView([p.lat, p.lon], Math.max(map.getZoom(), 11));
+};
+$("ddelete").onclick = () => { const id = sh.draft.id; openSheet("list"); deletePlace(id); };
+
+// ── controls
+const set = (k, v) => { cfg[k] = v; persist(); update(); };
+$("wminus").onclick = () => set("walk", Math.max(5, cfg.walk - 5));
+$("wplus").onclick = () => set("walk", Math.min(90, cfg.walk + 5));
+$("span").onclick = (e) => { const v = e.target.closest("button")?.dataset.v; if (v) set("span", +v); };
+$("radius").oninput = (e) => { cfg.radius = +e.target.value; $("radiusv").textContent = `${cfg.radius} km`; circle?.setRadius(cfg.radius * 1000); };
+$("radius").onchange = () => set("radius", cfg.radius);
+$("drizzle").onchange = (e) => set("drizzle_ok", e.target.checked);
+$("lvl").onclick = (e) => { const v = e.target.closest("button")?.dataset.v; if (v) set("dry_max", +v); };
+
+// ── run: read the feed now and every minute while the page is visible
+let busy = false;
+async function tick() {
+  if (busy) return;
+  busy = true;
+  try { await refresh(); R.error = ""; }
+  catch (e) { console.warn(e); R.error = "radar feed unavailable"; }
+  try { await buildModel(); } catch (e) { console.warn(e); }
+  busy = false;
+  watchTick(); update();
+}
+render();
+tick();
+setInterval(() => { if (!document.hidden || cfg.watch?.active) tick(); }, MIN);
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(P.timer); else { tick(); if (P.playing) schedule(); } });
+</script>
+</body>
+</html>
