@@ -11,6 +11,10 @@
 // KV (binding FRAMES): "latest" = the JSON above; "frame:<id>" = the PNG, kept for KEEP seconds.
 // Free-tier budget: about 290 new frames a day, so about 580 KV writes (limit 1,000); IMS sees one listing
 // request per run and each frame once, however many people use the page.
+// Reads: a frame never changes, so it is answered from Cloudflare's cache when it is there, then from this
+// isolate's memory, and only then from KV (limit 100,000 reads a day). A frame that is not in the current listing is
+// refused without asking KV. Many visitors, or one visitor in a loop, cost a handful of KV reads per frame instead
+// of one per request.
 // Radar data: Israel Meteorological Service (ims.gov.il), passed on under its terms of use (ims.gov.il/he/termOfuse).
 
 const IMS = "https://ims.gov.il";
@@ -57,28 +61,54 @@ async function pull(env) {
   return { listed: listed.length, added, frames: frames.length };
 }
 
-let memo = null, memoAt = 0;    // per-isolate: spares KV reads when many people ask at once
+let memo = null, memoAt = 0, listed = new Set();    // per-isolate: the listing, re-read from KV at most every 30 s
+const held = new Map();         // per-isolate: frame id -> PNG bytes, for the frames in the listing
+const FRAME_HEADERS = { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400, immutable" };
+
+async function latest(env) {
+  if (!memo || Date.now() - memoAt > 30_000) {
+    memo = await env.FRAMES.get("latest"); memoAt = Date.now();
+    try { listed = new Set(JSON.parse(memo).frames.map((f) => f.id)); } catch { listed = new Set(); }
+    for (const id of held.keys()) if (!listed.has(id)) held.delete(id);
+  }
+  return memo;
+}
+async function frameBytes(env, id) {
+  await latest(env);
+  if (!listed.has(id)) return null;                     // not a current frame: no KV read
+  if (!held.has(id)) {
+    const png = await env.FRAMES.get("frame:" + id, "arrayBuffer");
+    if (!png) return null;
+    held.set(id, png);
+  }
+  return held.get(id);
+}
 
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(pull(env).then((r) => console.log(JSON.stringify(r)), (e) => console.error(e.message)));
   },
 
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const path = new URL(req.url).pathname;
     const send = (status, body, headers = {}) => new Response(body, { status, headers: { ...CORS, ...headers } });
     if (req.method === "OPTIONS") return send(204, null);
     if (req.method !== "GET" && req.method !== "HEAD") return send(405, "method not allowed");
     if (path === "/latest.json") {
-      if (!memo || Date.now() - memoAt > 30_000) { memo = await env.FRAMES.get("latest"); memoAt = Date.now(); }
+      await latest(env);
       return memo ? send(200, memo, { "Content-Type": "application/json", "Cache-Control": "public, max-age=30" })
         : send(503, "no radar data yet");
     }
     const m = path.match(/^\/frame\/(\d{12})\.png$/);
     if (m) {
-      const png = await env.FRAMES.get("frame:" + m[1], "arrayBuffer");
-      return png ? send(200, png, { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400, immutable" })
-        : send(404, "no such frame");
+      const key = new Request(new URL(path, req.url), { method: "GET" });     // no query string: one cache entry per frame
+      const hit = await caches.default.match(key).catch(() => null);
+      if (hit) return hit;
+      const png = await frameBytes(env, m[1]);
+      if (!png) return send(404, "no such frame", { "Cache-Control": "no-store" });
+      const res = send(200, png, FRAME_HEADERS);
+      ctx.waitUntil(caches.default.put(key, res.clone()).catch(() => {}));
+      return res;
     }
     if (path === "/") return send(200, "Nimbus Gap radar relay. Radar data: Israel Meteorological Service (ims.gov.il).");
     return send(404, "not found");
