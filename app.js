@@ -54,7 +54,7 @@ const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } 
 // ── words: English and Hebrew. A value is a string or a function of the things it mentions.
 const STR = {
   en: {
-    other_lang: "עברית", loading: "Loading radar…", credit_pre: "Radar data:", ims_name: "Israel Meteorological Service (IMS)",
+    app_name: "Nimbus Gap", other_lang: "עברית", loading: "Loading radar…", credit_pre: "Radar data:", ims_name: "Israel Meteorological Service (IMS)",
     places: "Places", chart_aria: "Rain timeline", lg_observed: "observed", lg_estimate: "estimate", lg_slot: "clear slot",
     drizzle_check: "Count light drizzle as clear", upto: "Up to (mm/h)", walk: "Walk length", shorter: "Shorter", longer: "Longer",
     span: "Start within", span30: "30 min", span60: "1 h", span90: "1.5 h", span120: "2 h",
@@ -131,7 +131,7 @@ const STR = {
     foot: 'Radar data: Israel Meteorological Service (IMS). Estimate only: it can be wrong. Not for safety decisions; for official forecasts and warnings see <a href="https://ims.gov.il" rel="noopener" target="_blank">ims.gov.il</a>.',
   },
   he: {
-    other_lang: "English", loading: "טוען מכ״ם…", credit_pre: "נתוני מכ״ם:", ims_name: "השירות המטאורולוגי הישראלי",
+    app_name: "נימבוס גאפ", other_lang: "English", loading: "טוען מכ״ם…", credit_pre: "נתוני מכ״ם:", ims_name: "השירות המטאורולוגי הישראלי",
     places: "מקומות", chart_aria: "ציר הזמן של הגשם", lg_observed: "נמדד", lg_estimate: "הערכה", lg_slot: "חלון פנוי",
     drizzle_check: "טפטוף קל נחשב פנוי", upto: "עד (מ״מ/שעה)", walk: "משך ההליכה", shorter: "קצר יותר", longer: "ארוך יותר",
     span: "יציאה בתוך", span30: "30 דק׳", span60: "שעה", span90: "שעה וחצי", span120: "שעתיים",
@@ -215,7 +215,7 @@ function t(key, ...a) {
 }
 function applyLang() {             // the fixed words of the page; everything else is written by render()
   const he = cfg.lang === "he", root = document.documentElement;
-  root.lang = cfg.lang; root.dir = he ? "rtl" : "ltr";
+  root.lang = cfg.lang; root.dir = he ? "rtl" : "ltr"; document.title = t("app_name");
   for (const el of document.querySelectorAll("[data-t]")) el.textContent = t(el.dataset.t);
   for (const el of document.querySelectorAll("[data-t-aria]")) el.setAttribute("aria-label", t(el.dataset.tAria));
   for (const el of document.querySelectorAll("[data-t-ph]")) el.placeholder = t(el.dataset.tPh);
