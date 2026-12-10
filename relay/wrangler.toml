@@ -1,7 +1,7 @@
 # Nimbus Gap radar relay (Cloudflare Worker, free plan).
 #
 # First deploy, from this folder, logged in to the Cloudflare account that should own it:
-#   npx wrangler kv namespace create FRAMES      -> put the id it prints below
+#   npx wrangler kv namespace create FRAMES      -> put the id it prints below (a new account needs its own)
 #   npx wrangler deploy
 #   npx wrangler tail                            -> watch the cron runs ("IMS listing: HTTP ..." = IMS refused us)
 name = "nimbus-gap-relay"
@@ -14,4 +14,4 @@ crons = ["*/2 * * * *"]
 
 [[kv_namespaces]]
 binding = "FRAMES"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "2e91972989d2414bba1c1a9620a7622d"

@@ -18,7 +18,7 @@
 <script>
 // Base URL of the radar relay. On this machine dev-relay.mjs serves it next to the page; in production it is the
 // Cloudflare Worker in relay/ (set its address here after the first deploy).
-window.RAIN_FEED = ["localhost", "127.0.0.1"].includes(location.hostname) ? "feed" : "https://RELAY_ADDRESS_NOT_SET";
+window.RAIN_FEED = ["localhost", "127.0.0.1"].includes(location.hostname) ? "feed" : "https://nimbus-gap-relay.nimbus-gap.workers.dev";
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
