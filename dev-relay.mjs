@@ -15,12 +15,16 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { extname } from "node:path";
 
 const PORT = +process.argv[2] || 8787;
 const IMS = "https://ims.gov.il";
 const UA = { "User-Agent": "rain-relay/1 (rain radar relay)" };
-const PAGE = fileURLToPath(new URL("./index.html", import.meta.url));
-const SW = fileURLToPath(new URL("./sw.js", import.meta.url));
+const ROOT = new URL("./", import.meta.url);
+// the page's own files: only these names, straight from this folder
+const STATIC = /^\/(index\.html|app\.js|sw\.js|icon\.svg|manifest\.webmanifest|fonts\/[\w-]+\.woff2|icons\/[\w-]+\.png|docs\/[\w-]+\.(png|jpg))$/;
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml",
+  ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".png": "image/png", ".jpg": "image/jpeg" };
 
 let listing = null, listedAt = 0;
 const paths = new Map();    // frame id -> IMS path
@@ -66,8 +70,8 @@ createServer(async (req, res) => {
   try {
     const path = new URL(req.url, "http://x").pathname;
     const m = path.match(/^\/feed\/frame\/(\d{12})\.png$/);
-    if (path === "/" || path === "/index.html") return send(200, "text/html; charset=utf-8", await readFile(PAGE));
-    if (path === "/sw.js") return send(200, "text/javascript; charset=utf-8", await readFile(SW));
+    const file = path === "/" ? "/index.html" : path;
+    if (STATIC.test(file)) return send(200, TYPES[extname(file)], await readFile(fileURLToPath(new URL("." + file, ROOT))));
     if (path === "/feed/latest.json") return send(200, "application/json", JSON.stringify(await latest()), "max-age=30");
     if (m) {
       const png = await frame(m[1]);
