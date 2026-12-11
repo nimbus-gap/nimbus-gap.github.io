@@ -17,3 +17,8 @@ Map
   (https://www.openstreetmap.org/copyright). Address search by Photon (Komoot).
   Map library: Leaflet, (c) Volodymyr Agafonkin and CloudMade, BSD 2-Clause License. It is loaded from a CDN and
   is not part of this repository.
+
+Banner images (docs/hero.png, docs/og.jpg)
+  The cloud mark is the "cloud" icon from Lucide (https://lucide.dev), ISC License, (c) Lucide Contributors;
+  portions (c) Cole Bemis, as part of Feather (MIT). The text is set in Space Grotesk and Inter, both under the
+  SIL Open Font License; the fonts themselves are not part of this repository.
