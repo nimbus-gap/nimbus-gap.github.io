@@ -100,8 +100,9 @@ To deploy your own copy:
 ## Credits and terms
 
 - **Radar data:** Israel Meteorological Service (IMS), used under its
-  [terms of use](https://ims.gov.il/he/termOfuse). IMS bears no responsibility for the data or its use and is not a
-  party to this project.
+  [terms of use](https://ims.gov.il/he/termOfuse) (the Hebrew text, which allows copying, distribution and derived
+  works with a prominent credit). IMS bears no responsibility for the data or its use and is not a party to this
+  project.
 - **Map and address data:** © OpenStreetMap contributors. Address search by Photon (Komoot). Map library: Leaflet.
-- **Typeface:** Rubik, under the SIL Open Font License.
+- **Typeface:** Rubik, © The Rubik Project Authors, under the SIL Open Font License ([`fonts/OFL.txt`](fonts/OFL.txt)).
 - **Code:** MIT licence, see [`LICENSE`](LICENSE). Provided as is, with no warranty.
