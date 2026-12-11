@@ -105,4 +105,4 @@ To deploy your own copy:
   project.
 - **Map and address data:** © OpenStreetMap contributors. Address search by Photon (Komoot). Map library: Leaflet.
 - **Typeface:** Rubik, © The Rubik Project Authors, under the SIL Open Font License ([`fonts/OFL.txt`](fonts/OFL.txt)).
-- **Code:** MIT licence, see [`LICENSE`](LICENSE). Provided as is, with no warranty.
+- **Code:** MIT licence, see [`LICENSE`](LICENSE); it covers the code only, and [`NOTICE`](NOTICE) lists what belongs to others. Provided as is, with no warranty.

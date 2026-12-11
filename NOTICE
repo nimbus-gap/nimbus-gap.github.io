@@ -1,0 +1,19 @@
+Nimbus Gap
+Copyright (c) 2026 Nimbus Gap contributors
+
+The code in this repository is under the MIT licence (see LICENSE). That licence covers the code only.
+
+Radar data
+  The radar data is the property of the Israel Meteorological Service (IMS) and is subject to its own terms of
+  use (https://ims.gov.il/he/termOfuse). IMS bears no responsibility for the data or its use and is not a party
+  to this project.
+
+Typeface
+  Rubik, Copyright 2015 The Rubik Project Authors (https://github.com/googlefonts/rubik), under the SIL Open
+  Font License 1.1 (see fonts/OFL.txt). The files in fonts/ are subsets of it.
+
+Map
+  Map and address data: (c) OpenStreetMap contributors, under the Open Database License
+  (https://www.openstreetmap.org/copyright). Address search by Photon (Komoot).
+  Map library: Leaflet, (c) Volodymyr Agafonkin and CloudMade, BSD 2-Clause License. It is loaded from a CDN and
+  is not part of this repository.
