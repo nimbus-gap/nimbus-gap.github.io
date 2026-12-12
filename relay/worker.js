@@ -9,8 +9,8 @@
 //   GET /frame/<id>.png        one frame: 940x940 PNG, transparent = no rain, colours = the colour bar's classes
 //
 // KV (binding FRAMES): "latest" = the JSON above; "frame:<id>" = the PNG, kept for KEEP seconds.
-// Free-tier budget: about 290 new frames a day, so about 580 KV writes (limit 1,000); IMS sees one listing
-// request per run and each frame once, however many people use the page.
+// Free-tier budget: about 290 new frames a day, each one frame write and one listing write, so about 580 KV writes
+// (limit 1,000). IMS sees one listing request per run and each frame once, however many people use the page.
 // Reads: a frame never changes, so it is answered from Cloudflare's cache when it is there, then from this
 // isolate's memory, and only then from KV (limit 100,000 reads a day). A frame that is not in the current listing is
 // refused without asking KV. Many visitors, or one visitor in a loop, cost a handful of KV reads per frame instead
@@ -20,7 +20,8 @@
 const IMS = "https://ims.gov.il";
 const UA = { "User-Agent": "nimbus-gap-relay/1 (rain radar relay)" };
 const KEEP = 3 * 3600;      // seconds a frame stays in KV (the listing covers ~2 h)
-const MAX_NEW = 30;         // new frames per run: stays under the free plan's 50 outgoing requests
+const STALE = 30 * 60;      // seconds without a new frame after which the listing is rewritten anyway
+const MAX_NEW = 30;        // new frames per run: stays under the free plan's 50 outgoing requests
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS" };
 
 async function pull(env) {
@@ -56,8 +57,13 @@ async function pull(env) {
     frames.push({ id: it.id });
   }
   const next = { updated: new Date().toISOString(), frames, colorbar };
-  if (JSON.stringify([prev.frames, prev.colorbar]) !== JSON.stringify([frames, colorbar]))
-    await env.FRAMES.put("latest", JSON.stringify(next));     // written only when something changed (KV write budget)
+  // KV write budget: the listing is written when a frame was added or the colour bar changed. An old frame leaving
+  // the IMS listing is not worth a write of its own (it stays in KV for KEEP seconds and leaves the listing with the
+  // next new frame), unless no new frame has come for STALE seconds.
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const stale = Date.now() - Date.parse(prev.updated || 0) > STALE * 1000;
+  if (added || !same(prev.colorbar, colorbar) || (stale && !same(prev.frames, frames)))
+    await env.FRAMES.put("latest", JSON.stringify(next));
   return { listed: listed.length, added, frames: frames.length };
 }
 
